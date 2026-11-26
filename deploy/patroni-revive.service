@@ -1,0 +1,32 @@
+[Unit]
+Description=patroni-revive: reinitialize a Patroni replica that can no longer catch up
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+# Secrets are handed over as systemd credentials: the program reads
+# $CREDENTIALS_DIRECTORY/patroni-password and .../webhook itself, so they never
+# appear in the command line or the environment (works on systemd >= 247).
+LoadCredential=patroni-password:/etc/patroni-revive/patroni-password
+LoadCredential=webhook:/etc/patroni-revive/webhook
+# state goes to $STATE_DIRECTORY/state.json
+ExecStart=/usr/local/bin/patroni-revive -patroni-url http://127.0.0.1:8008 -user patroni
+Restart=always
+RestartSec=10
+
+DynamicUser=yes
+StateDirectory=patroni-revive
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

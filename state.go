@@ -8,11 +8,14 @@ import (
 	"time"
 )
 
-// history remembers when this tool last reinitialized the member, so the
-// rate limits survive restarts. An empty path keeps it in memory only.
+// history remembers when this tool last reinitialized or failed back the
+// member, so the rate limits and failback stability window survive restarts.
+// An empty path keeps it in memory only.
 type history struct {
-	path    string
-	Reinits []time.Time `json:"reinits"`
+	path         string
+	Reinits      []time.Time `json:"reinits"`
+	Failbacks    []time.Time `json:"failbacks,omitempty"`
+	HealthySince time.Time   `json:"healthy_since,omitempty"`
 }
 
 func loadHistory(path string) (*history, error) {
@@ -33,18 +36,43 @@ func loadHistory(path string) (*history, error) {
 	return h, nil
 }
 
-func (h *history) record(t time.Time) error {
-	h.Reinits = append(h.Reinits, t)
-	// keep a week, plenty for the per-day limit
-	cut := t.Add(-7 * 24 * time.Hour)
-	kept := h.Reinits[:0]
-	for _, r := range h.Reinits {
+func pruneTimes(ts []time.Time, cut time.Time) []time.Time {
+	kept := ts[:0]
+	for _, r := range ts {
 		if r.After(cut) {
 			kept = append(kept, r)
 		}
 	}
-	h.Reinits = kept
+	return kept
+}
+
+func (h *history) record(t time.Time) error {
+	h.Reinits = append(h.Reinits, t)
+	// keep a week, plenty for the per-day limit
+	h.Reinits = pruneTimes(h.Reinits, t.Add(-7*24*time.Hour))
 	return h.save()
+}
+
+func (h *history) recordFailback(t time.Time) error {
+	h.Failbacks = append(h.Failbacks, t)
+	h.Failbacks = pruneTimes(h.Failbacks, t.Add(-7*24*time.Hour))
+	h.HealthySince = time.Time{}
+	return h.save()
+}
+
+func (h *history) setHealthySince(t time.Time) error {
+	if h.HealthySince.Equal(t) {
+		return nil
+	}
+	h.HealthySince = t
+	return h.save()
+}
+
+func (h *history) lastFailback() time.Time {
+	if len(h.Failbacks) == 0 {
+		return time.Time{}
+	}
+	return h.Failbacks[len(h.Failbacks)-1]
 }
 
 func (h *history) save() error {

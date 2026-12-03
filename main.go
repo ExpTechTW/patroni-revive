@@ -82,9 +82,13 @@ func main() {
 		grace       = flag.Duration("grace", envDuration("PATRONI_REVIVE_GRACE", 10*time.Minute), "how long a replica may be not streaming before it is reinitialized")
 		minInterval = flag.Duration("min-interval", envDuration("PATRONI_REVIVE_MIN_INTERVAL", time.Hour), "minimum time between two reinitializations")
 		maxPerDay   = flag.Int("max-per-day", envInt("PATRONI_REVIVE_MAX_PER_DAY", 3), "stop and alert after this many reinitializations in 24h")
-		recovery    = flag.Duration("recovery-timeout", envDuration("PATRONI_REVIVE_RECOVERY_TIMEOUT", 30*time.Minute), "alert if the replica is not streaming this long after a reinitialize")
-		dryRun      = flag.Bool("dry-run", env("PATRONI_REVIVE_DRY_RUN", "") == "1", "only report what would be done")
-		once        = flag.Bool("once", false, "run one check and exit")
+		recovery         = flag.Duration("recovery-timeout", envDuration("PATRONI_REVIVE_RECOVERY_TIMEOUT", 30*time.Minute), "alert if the replica is not streaming this long after a reinitialize")
+		dryRun           = flag.Bool("dry-run", env("PATRONI_REVIVE_DRY_RUN", "") == "1", "only report what would be done")
+		preferPrimary    = flag.Bool("prefer-primary", env("PATRONI_REVIVE_PREFER_PRIMARY", "") == "1", "automatically switchover back when this host has been a healthy streaming replica")
+		failbackAfter    = flag.Duration("failback-after", envDuration("PATRONI_REVIVE_FAILBACK_AFTER", time.Hour), "how long this replica must stream continuously with low lag before automatic failback")
+		failbackCooldown = flag.Duration("failback-cooldown", envDuration("PATRONI_REVIVE_FAILBACK_COOLDOWN", 6*time.Hour), "minimum time between two automatic failbacks")
+		failbackMaxLag   = flag.Int64("failback-max-lag", int64(envInt("PATRONI_REVIVE_FAILBACK_MAX_LAG", 1<<20)), "maximum replication lag in bytes allowed for automatic failback")
+		once             = flag.Bool("once", false, "run one check and exit")
 		testNotify  = flag.Bool("test-notify", false, "send a test notification and exit")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -115,6 +119,9 @@ func main() {
 	if *interval <= 0 || *grace <= 0 || *maxPerDay < 1 {
 		fatal("interval and grace must be > 0, max-per-day >= 1")
 	}
+	if *preferPrimary && (*failbackAfter <= 0 || *failbackCooldown < 0 || *failbackMaxLag < 0) {
+		fatal("failback-after must be > 0, failback-cooldown and failback-max-lag must be >= 0")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -135,10 +142,22 @@ func main() {
 	if err != nil {
 		fatal("cannot read state file", "err", err)
 	}
-	cfg := Config{Interval: *interval, Grace: *grace, MinInterval: *minInterval, MaxPerDay: *maxPerDay, RecoveryTimeout: *recovery, DryRun: *dryRun}
+	cfg := Config{
+		Interval:         *interval,
+		Grace:            *grace,
+		MinInterval:      *minInterval,
+		MaxPerDay:        *maxPerDay,
+		RecoveryTimeout:  *recovery,
+		DryRun:           *dryRun,
+		PreferPrimary:    *preferPrimary,
+		FailbackAfter:    *failbackAfter,
+		FailbackCooldown: *failbackCooldown,
+		FailbackMaxLag:   *failbackMaxLag,
+	}
 	w := newWatcher(cfg, newPatroni(*url, *user, password), notifier, hist, log)
 	log.Info("patroni-revive starting", "version", version, "patroni", *url, "grace", *grace,
 		"min_interval", *minInterval, "max_per_day", *maxPerDay, "dry_run", *dryRun,
+		"prefer_primary", *preferPrimary, "failback_after", *failbackAfter, "failback_cooldown", *failbackCooldown,
 		"auth", password != "", "webhook", hook != "", "state_file", *stateFile)
 	if *once {
 		w.Tick(ctx)

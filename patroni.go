@@ -45,6 +45,30 @@ type Cluster struct {
 	Pause   bool     `json:"pause"`
 }
 
+// Member returns the member with the given name, if present.
+func (c Cluster) Member(name string) (Member, bool) {
+	for _, m := range c.Members {
+		if m.Name == name {
+			return m, true
+		}
+	}
+	return Member{}, false
+}
+
+// LagBytes parses the replication lag in bytes from GET /cluster.
+// Returns (0, false) when lag is missing, null, "unknown", or negative.
+func (m Member) LagBytes() (int64, bool) {
+	raw := bytes.TrimSpace(m.Lag)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, false
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // Leader returns the running leader of the cluster, if any.
 func (c Cluster) Leader() (Member, bool) {
 	for _, m := range c.Members {
@@ -57,21 +81,23 @@ func (c Cluster) Leader() (Member, bool) {
 
 // Patroni talks to the REST API of the local Patroni member.
 type Patroni struct {
-	BaseURL  string
-	User     string
-	Password string
-	HTTP     *http.Client
-	Dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	BaseURL        string
+	User           string
+	Password       string
+	HTTP           *http.Client
+	SwitchoverHTTP *http.Client
+	Dial           func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func newPatroni(baseURL, user, password string) *Patroni {
 	d := &net.Dialer{Timeout: 3 * time.Second}
 	return &Patroni{
-		BaseURL:  strings.TrimRight(baseURL, "/"),
-		User:     user,
-		Password: password,
-		HTTP:     &http.Client{Timeout: 5 * time.Second},
-		Dial:     d.DialContext,
+		BaseURL:        strings.TrimRight(baseURL, "/"),
+		User:           user,
+		Password:       password,
+		HTTP:           &http.Client{Timeout: 5 * time.Second},
+		SwitchoverHTTP: &http.Client{Timeout: 45 * time.Second},
+		Dial:           d.DialContext,
 	}
 }
 
@@ -157,6 +183,41 @@ func (p *Patroni) Reinitialize(ctx context.Context) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("POST /reinitialize: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// Switchover requests a planned switchover from leader to candidate via the
+// local Patroni REST API (POST /switchover). Patroni handles this synchronously
+// so SwitchoverHTTP uses a longer timeout than normal status queries.
+func (p *Patroni) Switchover(ctx context.Context, leader, candidate string) error {
+	payload, err := json.Marshal(struct {
+		Leader    string `json:"leader"`
+		Candidate string `json:"candidate"`
+	}{Leader: leader, Candidate: candidate})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/switchover", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.User != "" {
+		req.SetBasicAuth(p.User, p.Password)
+	}
+	cli := p.SwitchoverHTTP
+	if cli == nil {
+		cli = p.HTTP
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST /switchover: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

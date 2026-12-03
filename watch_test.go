@@ -23,7 +23,12 @@ type fakePatroni struct {
 	members  []Member
 	pause    bool
 	leader   Status
-	reinits  int
+	reinits     int
+	switchovers int
+	lastSO      struct {
+		Leader    string `json:"leader"`
+		Candidate string `json:"candidate"`
+	}
 	authFail int
 	srv      *httptest.Server
 	pg       net.Listener // stands in for the leader's PostgreSQL port
@@ -59,7 +64,7 @@ func newFake(t *testing.T) *fakePatroni {
 	}
 	f.members = []Member{
 		{Name: "node1", Role: "leader", State: "running", Host: host, Port: p, APIURL: f.srv.URL + "/leader/patroni"},
-		{Name: "node2", Role: "replica", State: "streaming"},
+		{Name: "node2", Role: "replica", State: "streaming", Lag: json.RawMessage(`0`)},
 	}
 	return f
 }
@@ -86,6 +91,26 @@ func (f *fakePatroni) serve(w http.ResponseWriter, r *http.Request) {
 		f.reinits++
 		f.local.State = "creating replica"
 		io.WriteString(w, "reinitialize started")
+	case r.Method == http.MethodPost && r.URL.Path == "/switchover":
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "patroni" || p != "secret" {
+			f.authFail++
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body struct {
+			Leader    string `json:"leader"`
+			Candidate string `json:"candidate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.switchovers++
+		f.lastSO = body
+		f.local.Role = "primary"
+		f.local.ReplicationState = ""
+		io.WriteString(w, "Successfully switched over")
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -93,6 +118,7 @@ func (f *fakePatroni) serve(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakePatroni) set(fn func(f *fakePatroni)) { f.mu.Lock(); fn(f); f.mu.Unlock() }
 func (f *fakePatroni) count() int                  { f.mu.Lock(); defer f.mu.Unlock(); return f.reinits }
+func (f *fakePatroni) soCount() int                { f.mu.Lock(); defer f.mu.Unlock(); return f.switchovers }
 
 type recorder struct {
 	mu   sync.Mutex
@@ -327,5 +353,127 @@ func TestSecretFromSystemdCredential(t *testing.T) {
 	}
 	if got, _ := readSecret("", "PATRONI_REVIVE_PASSWORD", "webhook"); got != "" {
 		t.Fatalf("missing credential should be empty, got %q", got)
+	}
+}
+
+func preferPrimaryCfg() Config {
+	c := defaults
+	c.PreferPrimary = true
+	c.FailbackAfter = time.Hour
+	c.FailbackCooldown = 6 * time.Hour
+	c.FailbackMaxLag = 1 << 20
+	return c
+}
+
+func TestFailbackAfterStablePeriodAndCooldown(t *testing.T) {
+	f, w, rec, c := setup(t, preferPrimaryCfg())
+	ctx := context.Background()
+
+	w.Tick(ctx) // t=0: start stability window
+	c.add(59 * time.Minute)
+	w.Tick(ctx)
+	if f.soCount() != 0 {
+		t.Fatal("failed back before failback-after elapsed")
+	}
+
+	c.add(time.Minute) // t=60m: switchover
+	w.Tick(ctx)
+	if f.soCount() != 1 {
+		t.Fatalf("want 1 switchover, got %d", f.soCount())
+	}
+	if f.lastSO.Leader != "node1" || f.lastSO.Candidate != "node2" {
+		t.Fatalf("unexpected switchover payload: %+v", f.lastSO)
+	}
+	if !strings.Contains(rec.all(), "switched primary back") {
+		t.Fatalf("missing failback notification: %q", rec.all())
+	}
+
+	// Demoted back to replica soon after: cooldown (6h) must hold back another failback.
+	f.set(func(f *fakePatroni) { f.local.Role, f.local.ReplicationState = "replica", "streaming" })
+	c.add(30 * time.Minute) // t=90m: restart stability window
+	w.Tick(ctx)
+	c.add(2 * time.Hour) // t=210m: stable 2h, but only 2.5h since last failback
+	w.Tick(ctx)
+	if f.soCount() != 1 {
+		t.Fatalf("failback cooldown not honoured: %d", f.soCount())
+	}
+
+	c.add(4 * time.Hour) // t=450m: 6.5h since last failback
+	w.Tick(ctx)
+	if f.soCount() != 2 {
+		t.Fatalf("want second failback after cooldown, got %d", f.soCount())
+	}
+}
+
+func TestFailbackResetsOnHighLag(t *testing.T) {
+	f, w, _, c := setup(t, preferPrimaryCfg())
+	ctx := context.Background()
+
+	w.Tick(ctx) // t=0
+	c.add(50 * time.Minute)
+	f.set(func(f *fakePatroni) { f.members[1].Lag = json.RawMessage(`2097152`) }) // 2 MiB > 1 MiB
+	w.Tick(ctx)                                                                  // resets window
+
+	f.set(func(f *fakePatroni) { f.members[1].Lag = json.RawMessage(`0`) })
+	c.add(15 * time.Minute) // t=65m, starts new window here
+	w.Tick(ctx)
+	c.add(55 * time.Minute) // only 55m since restart
+	w.Tick(ctx)
+	if f.soCount() != 0 {
+		t.Fatal("lag spike did not reset stability window")
+	}
+
+	c.add(5 * time.Minute) // 60m since restart
+	w.Tick(ctx)
+	if f.soCount() != 1 {
+		t.Fatalf("want 1 switchover after clean 60m, got %d", f.soCount())
+	}
+}
+
+func TestFailbackSkippedWhenPaused(t *testing.T) {
+	f, w, _, c := setup(t, preferPrimaryCfg())
+	ctx := context.Background()
+	f.set(func(f *fakePatroni) { f.pause = true })
+	for i := 0; i < 90; i++ {
+		w.Tick(ctx)
+		c.add(time.Minute)
+	}
+	if f.soCount() != 0 {
+		t.Fatal("failed back while cluster was paused")
+	}
+}
+
+func TestFailbackDryRunNeverPosts(t *testing.T) {
+	cfg := preferPrimaryCfg()
+	cfg.DryRun = true
+	f, w, rec, c := setup(t, cfg)
+	ctx := context.Background()
+	for i := 0; i < 90; i++ {
+		w.Tick(ctx)
+		c.add(time.Minute)
+	}
+	if f.soCount() != 0 || strings.Count(rec.all(), "[dry-run] would switchover") != 1 {
+		t.Fatalf("switchovers=%d msgs=%q", f.soCount(), rec.all())
+	}
+}
+
+func TestFailbackHistoryPersists(t *testing.T) {
+	path := t.TempDir() + "/state.json"
+	h, _ := loadHistory(path)
+	t0 := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	if err := h.setHealthySince(t0); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := loadHistory(path)
+	if err != nil || !h2.HealthySince.Equal(t0) {
+		t.Fatalf("healthy_since not persisted: %v %v", h2.HealthySince, err)
+	}
+	t1 := t0.Add(time.Hour)
+	if err := h2.recordFailback(t1); err != nil {
+		t.Fatal(err)
+	}
+	h3, err := loadHistory(path)
+	if err != nil || !h3.lastFailback().Equal(t1) || !h3.HealthySince.IsZero() {
+		t.Fatalf("failback history not persisted cleanly: last=%v healthy=%v err=%v", h3.lastFailback(), h3.HealthySince, err)
 	}
 }

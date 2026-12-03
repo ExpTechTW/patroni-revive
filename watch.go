@@ -9,12 +9,16 @@ import (
 
 // Config holds the decision thresholds.
 type Config struct {
-	Interval        time.Duration // how often to look
-	Grace           time.Duration // how long a replica may be not streaming before acting
-	MinInterval     time.Duration // minimum time between two reinitializations
-	MaxPerDay       int           // give up (and say so) after this many in 24h
-	RecoveryTimeout time.Duration // how long a reinitialization may take to reach streaming
-	DryRun          bool
+	Interval         time.Duration // how often to look
+	Grace            time.Duration // how long a replica may be not streaming before acting
+	MinInterval      time.Duration // minimum time between two reinitializations
+	MaxPerDay        int           // give up (and say so) after this many in 24h
+	RecoveryTimeout  time.Duration // how long a reinitialization may take to reach streaming
+	DryRun           bool
+	PreferPrimary    bool          // automatically switchover back when this host is a stable replica
+	FailbackAfter    time.Duration // how long this replica must stream continuously with low lag before failback
+	FailbackCooldown time.Duration // minimum time between two automatic failbacks
+	FailbackMaxLag   int64         // maximum replication lag (bytes) allowed for failback stability
 }
 
 // Watcher decides, from the local member's point of view only, whether the
@@ -80,14 +84,17 @@ func (w *Watcher) Tick(ctx context.Context) {
 	who := st.Patroni.Scope + "/" + st.Patroni.Name
 
 	if st.Pause {
+		w.clearFailback("cluster is paused")
 		w.reset("cluster is paused")
 		return
 	}
 	if w.recovering {
+		w.clearFailback("")
 		w.checkRecovery(ctx, now, st, who)
 		return
 	}
 	if st.Role != "replica" {
+		w.clearFailback("")
 		w.reset("")
 		return
 	}
@@ -99,8 +106,12 @@ func (w *Watcher) Tick(ctx context.Context) {
 			}
 		}
 		w.reset("")
+		if w.cfg.PreferPrimary {
+			w.checkFailback(ctx, now, st, who)
+		}
 		return
 	}
+	w.clearFailback("replica not streaming")
 	if busy(st.State) {
 		w.reset("patroni is busy: " + st.State)
 		return
@@ -173,12 +184,91 @@ func (w *Watcher) checkRecovery(ctx context.Context, now time.Time, st Status, w
 	}
 }
 
+func (w *Watcher) checkFailback(ctx context.Context, now time.Time, st Status, who string) {
+	cl, err := w.api.Cluster(ctx)
+	if err != nil {
+		w.log.Warn("failback: cannot read cluster state", "err", err)
+		return
+	}
+	if cl.Pause {
+		w.clearFailback("cluster is paused")
+		return
+	}
+	leader, ok := cl.Leader()
+	if !ok || leader.Name == st.Patroni.Name {
+		w.clearFailback("no remote leader")
+		return
+	}
+	self, ok := cl.Member(st.Patroni.Name)
+	if !ok {
+		w.clearFailback("local member missing from cluster view")
+		return
+	}
+	lag, ok := self.LagBytes()
+	if !ok || lag > w.cfg.FailbackMaxLag {
+		w.clearFailback(fmt.Sprintf("lag too high or unknown (known=%v lag=%d)", ok, lag))
+		return
+	}
+
+	if w.hist.HealthySince.IsZero() {
+		if err := w.hist.setHealthySince(now); err != nil {
+			w.log.Error("cannot save failback stability start", "err", err)
+		}
+		w.log.Info("preferred primary is streaming with low lag; waiting before failback",
+			"member", who, "leader", leader.Name, "lag", lag, "after", w.cfg.FailbackAfter)
+	}
+	stable := now.Sub(w.hist.HealthySince).Round(time.Second)
+	if stable < w.cfg.FailbackAfter {
+		return
+	}
+	if last := w.hist.lastFailback(); !last.IsZero() && now.Sub(last) < w.cfg.FailbackCooldown {
+		w.log.Info("waiting for failback cooldown", "last", last, "cooldown", w.cfg.FailbackCooldown)
+		return
+	}
+	if err := w.api.CheckLeader(ctx, leader); err != nil {
+		w.log.Warn("failback: leader not reachable; waiting", "leader", leader.Name, "err", err)
+		return
+	}
+	if w.cfg.DryRun {
+		w.once(ctx, "failback-dryrun", fmt.Sprintf("🧪 %s: [dry-run] would switchover primary from %s (healthy streaming replica for %s, lag=%d B).", who, leader.Name, stable, lag))
+		return
+	}
+
+	w.log.Warn("failing back primary role", "member", who, "leader", leader.Name, "stable", stable, "lag", lag)
+	if err := w.api.Switchover(ctx, leader.Name, st.Patroni.Name); err != nil {
+		w.once(ctx, "failback-fail", fmt.Sprintf("❌ %s: failback switchover from %s failed: %v", who, leader.Name, err))
+		return
+	}
+	if err := w.hist.recordFailback(now); err != nil {
+		w.log.Error("cannot save failback state", "err", err)
+	}
+	w.told = map[string]bool{}
+	w.send(ctx, fmt.Sprintf("🔄 %s: switched primary back from %s (healthy streaming replica for %s, lag=%d B).", who, leader.Name, stable, lag))
+}
+
+func (w *Watcher) clearFailback(why string) {
+	if !w.hist.HealthySince.IsZero() {
+		if why != "" {
+			w.log.Info("resetting failback stability window", "why", why)
+		}
+		if err := w.hist.setHealthySince(time.Time{}); err != nil {
+			w.log.Error("cannot clear failback stability window", "err", err)
+		}
+	}
+	delete(w.told, "failback-dryrun")
+	delete(w.told, "failback-fail")
+}
+
 func (w *Watcher) reset(why string) {
 	if why != "" && !w.unhealthySince.IsZero() {
 		w.log.Info("not acting", "why", why)
 	}
 	w.unhealthySince = time.Time{}
-	w.told = map[string]bool{}
+	for k := range w.told {
+		if k != "failback-dryrun" && k != "failback-fail" {
+			delete(w.told, k)
+		}
+	}
 }
 
 func (w *Watcher) once(ctx context.Context, kind, msg string) {

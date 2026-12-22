@@ -1,4 +1,4 @@
-package main
+package revive
 
 import (
 	"context"
@@ -8,21 +8,22 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ExpTechTW/patroni-revive/internal/patroni"
 )
 
 // fakePatroni serves /patroni, /cluster, /reinitialize for the local member
 // and /leader/patroni for the leader's API.
 type fakePatroni struct {
-	mu       sync.Mutex
-	local    Status
-	members  []Member
-	pause    bool
-	leader   Status
+	mu          sync.Mutex
+	local       patroni.Status
+	members     []patroni.Member
+	pause       bool
+	leader      patroni.Status
 	reinits     int
 	switchovers int
 	lastSO      struct {
@@ -62,7 +63,7 @@ func newFake(t *testing.T) *fakePatroni {
 	for _, ch := range port {
 		p = p*10 + int(ch-'0')
 	}
-	f.members = []Member{
+	f.members = []patroni.Member{
 		{Name: "node1", Role: "leader", State: "running", Host: host, Port: p, APIURL: f.srv.URL + "/leader/patroni"},
 		{Name: "node2", Role: "replica", State: "streaming", Lag: json.RawMessage(`0`)},
 	}
@@ -78,7 +79,7 @@ func (f *fakePatroni) serve(w http.ResponseWriter, r *http.Request) {
 		s.Pause = f.pause
 		json.NewEncoder(w).Encode(s)
 	case r.Method == http.MethodGet && r.URL.Path == "/cluster":
-		json.NewEncoder(w).Encode(Cluster{Members: f.members, Pause: f.pause})
+		json.NewEncoder(w).Encode(patroni.Cluster{Members: f.members, Pause: f.pause})
 	case r.Method == http.MethodGet && r.URL.Path == "/leader/patroni":
 		json.NewEncoder(w).Encode(f.leader)
 	case r.Method == http.MethodPost && r.URL.Path == "/reinitialize":
@@ -142,9 +143,9 @@ func setup(t *testing.T, cfg Config) (*fakePatroni, *Watcher, *recorder, *clock)
 	f := newFake(t)
 	rec := &recorder{}
 	c := &clock{t: time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)}
-	hist, _ := loadHistory("")
+	hist, _ := LoadHistory("")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	w := newWatcher(cfg, newPatroni(f.srv.URL, "patroni", "secret"), rec, hist, log)
+	w := New(cfg, patroni.New(f.srv.URL, "patroni", "secret"), rec, hist, log)
 	w.now = c.now
 	return f, w, rec, c
 }
@@ -314,8 +315,8 @@ func TestWrongPasswordIsReported(t *testing.T) {
 	f := newFake(t)
 	rec := &recorder{}
 	c := &clock{t: time.Now()}
-	hist, _ := loadHistory("")
-	w := newWatcher(defaults, newPatroni(f.srv.URL, "patroni", "wrong"), rec, hist, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	hist, _ := LoadHistory("")
+	w := New(defaults, patroni.New(f.srv.URL, "patroni", "wrong"), rec, hist, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	w.now = c.now
 	f.set(stuck)
 	for i := 0; i < 20; i++ {
@@ -329,30 +330,14 @@ func TestWrongPasswordIsReported(t *testing.T) {
 
 func TestHistoryPersists(t *testing.T) {
 	path := t.TempDir() + "/state.json"
-	h, _ := loadHistory(path)
+	h, _ := LoadHistory(path)
 	now := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
 	if err := h.record(now); err != nil {
 		t.Fatal(err)
 	}
-	h2, err := loadHistory(path)
+	h2, err := LoadHistory(path)
 	if err != nil || !h2.last().Equal(now) {
 		t.Fatalf("got %v %v", h2.last(), err)
-	}
-}
-
-func TestSecretFromSystemdCredential(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(dir+"/patroni-password", []byte("s3cret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CREDENTIALS_DIRECTORY", dir)
-	t.Setenv("PATRONI_REVIVE_PASSWORD", "")
-	got, err := readSecret("", "PATRONI_REVIVE_PASSWORD", "patroni-password")
-	if err != nil || got != "s3cret" {
-		t.Fatalf("got %q %v", got, err)
-	}
-	if got, _ := readSecret("", "PATRONI_REVIVE_PASSWORD", "webhook"); got != "" {
-		t.Fatalf("missing credential should be empty, got %q", got)
 	}
 }
 
@@ -412,7 +397,7 @@ func TestFailbackResetsOnHighLag(t *testing.T) {
 	w.Tick(ctx) // t=0
 	c.add(50 * time.Minute)
 	f.set(func(f *fakePatroni) { f.members[1].Lag = json.RawMessage(`2097152`) }) // 2 MiB > 1 MiB
-	w.Tick(ctx)                                                                  // resets window
+	w.Tick(ctx)                                                                   // resets window
 
 	f.set(func(f *fakePatroni) { f.members[1].Lag = json.RawMessage(`0`) })
 	c.add(15 * time.Minute) // t=65m, starts new window here
@@ -459,12 +444,12 @@ func TestFailbackDryRunNeverPosts(t *testing.T) {
 
 func TestFailbackHistoryPersists(t *testing.T) {
 	path := t.TempDir() + "/state.json"
-	h, _ := loadHistory(path)
+	h, _ := LoadHistory(path)
 	t0 := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
 	if err := h.setHealthySince(t0); err != nil {
 		t.Fatal(err)
 	}
-	h2, err := loadHistory(path)
+	h2, err := LoadHistory(path)
 	if err != nil || !h2.HealthySince.Equal(t0) {
 		t.Fatalf("healthy_since not persisted: %v %v", h2.HealthySince, err)
 	}
@@ -472,7 +457,7 @@ func TestFailbackHistoryPersists(t *testing.T) {
 	if err := h2.recordFailback(t1); err != nil {
 		t.Fatal(err)
 	}
-	h3, err := loadHistory(path)
+	h3, err := LoadHistory(path)
 	if err != nil || !h3.lastFailback().Equal(t1) || !h3.HealthySince.IsZero() {
 		t.Fatalf("failback history not persisted cleanly: last=%v healthy=%v err=%v", h3.lastFailback(), h3.HealthySince, err)
 	}

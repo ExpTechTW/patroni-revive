@@ -1,4 +1,6 @@
-package main
+// Package notify sends one-line messages to a human: a Discord-compatible
+// webhook, or nowhere (log only).
+package notify
 
 import (
 	"bytes"
@@ -21,10 +23,12 @@ type Discord struct {
 	HTTP *http.Client
 }
 
-func newDiscord(url string) *Discord {
+// NewDiscord returns a notifier posting to the given webhook URL.
+func NewDiscord(url string) *Discord {
 	return &Discord{URL: url, HTTP: &http.Client{Timeout: 10 * time.Second}}
 }
 
+// Notify posts msg to the webhook. Mentions are disabled.
 func (d *Discord) Notify(ctx context.Context, msg string) error {
 	body, err := json.Marshal(map[string]any{
 		"username":         "patroni-revive",
@@ -60,7 +64,8 @@ func stripURL(err error) error {
 	return err
 }
 
-// logOnly is used when no webhook is configured.
-type logOnly struct{}
+// LogOnly is used when no webhook is configured.
+type LogOnly struct{}
 
-func (logOnly) Notify(context.Context, string) error { return nil }
+// Notify does nothing: the caller already logs the message.
+func (LogOnly) Notify(context.Context, string) error { return nil }

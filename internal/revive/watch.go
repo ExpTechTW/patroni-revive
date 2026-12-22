@@ -1,10 +1,15 @@
-package main
+// Package revive decides, from the local Patroni member's point of view, when
+// to reinitialize a stuck replica and when to fail the primary role back.
+package revive
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/ExpTechTW/patroni-revive/internal/notify"
+	"github.com/ExpTechTW/patroni-revive/internal/patroni"
 )
 
 // Config holds the decision thresholds.
@@ -24,12 +29,12 @@ type Config struct {
 // Watcher decides, from the local member's point of view only, whether the
 // replica on this host is stuck and should be reinitialized.
 type Watcher struct {
-	cfg    Config
-	api    *Patroni
-	notify Notifier
-	hist   *history
-	log    *slog.Logger
-	now    func() time.Time
+	cfg      Config
+	api      *patroni.Client
+	notifier notify.Notifier
+	hist     *History
+	log      *slog.Logger
+	now      func() time.Time
 
 	unhealthySince time.Time
 	recovering     bool
@@ -37,8 +42,9 @@ type Watcher struct {
 	told           map[string]bool // one message per episode and kind
 }
 
-func newWatcher(cfg Config, api *Patroni, n Notifier, h *history, log *slog.Logger) *Watcher {
-	return &Watcher{cfg: cfg, api: api, notify: n, hist: h, log: log, now: time.Now, told: map[string]bool{}}
+// New returns a Watcher acting on the member behind api.
+func New(cfg Config, api *patroni.Client, n notify.Notifier, h *History, log *slog.Logger) *Watcher {
+	return &Watcher{cfg: cfg, api: api, notifier: n, hist: h, log: log, now: time.Now, told: map[string]bool{}}
 }
 
 // Run checks every Interval until ctx is cancelled.
@@ -55,7 +61,7 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
-func healthy(s Status) bool { return s.State == "running" && s.ReplicationState == "streaming" }
+func healthy(s patroni.Status) bool { return s.State == "running" && s.ReplicationState == "streaming" }
 
 // busy reports states in which Patroni itself is already acting on PostgreSQL.
 func busy(state string) bool {
@@ -170,7 +176,7 @@ func (w *Watcher) Tick(ctx context.Context) {
 	w.send(ctx, fmt.Sprintf("🔄 %s: reinitializing replica from leader %s (not streaming for %s, %s).", who, leader.Name, down, reason))
 }
 
-func (w *Watcher) checkRecovery(ctx context.Context, now time.Time, st Status, who string) {
+func (w *Watcher) checkRecovery(ctx context.Context, now time.Time, st patroni.Status, who string) {
 	took := now.Sub(w.reinitAt).Round(time.Second)
 	if st.Role == "replica" && healthy(st) {
 		w.send(ctx, fmt.Sprintf("✅ %s: replica is streaming again, %s after reinitialize.", who, took))
@@ -184,7 +190,7 @@ func (w *Watcher) checkRecovery(ctx context.Context, now time.Time, st Status, w
 	}
 }
 
-func (w *Watcher) checkFailback(ctx context.Context, now time.Time, st Status, who string) {
+func (w *Watcher) checkFailback(ctx context.Context, now time.Time, st patroni.Status, who string) {
 	cl, err := w.api.Cluster(ctx)
 	if err != nil {
 		w.log.Warn("failback: cannot read cluster state", "err", err)
@@ -283,7 +289,7 @@ func (w *Watcher) send(ctx context.Context, msg string) {
 	w.log.Warn(msg)
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := w.notify.Notify(ctx, msg); err != nil {
+	if err := w.notifier.Notify(ctx, msg); err != nil {
 		w.log.Error("notification failed", "err", err)
 	}
 }

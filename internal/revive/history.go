@@ -1,4 +1,4 @@
-package main
+package revive
 
 import (
 	"encoding/json"
@@ -8,18 +8,20 @@ import (
 	"time"
 )
 
-// history remembers when this tool last reinitialized or failed back the
+// History remembers when this tool last reinitialized or failed back the
 // member, so the rate limits and failback stability window survive restarts.
 // An empty path keeps it in memory only.
-type history struct {
+type History struct {
 	path         string
 	Reinits      []time.Time `json:"reinits"`
 	Failbacks    []time.Time `json:"failbacks,omitempty"`
 	HealthySince time.Time   `json:"healthy_since,omitempty"`
 }
 
-func loadHistory(path string) (*history, error) {
-	h := &history{path: path}
+// LoadHistory reads the state file at path. A missing file or an empty path
+// starts with no history.
+func LoadHistory(path string) (*History, error) {
+	h := &History{path: path}
 	if path == "" {
 		return h, nil
 	}
@@ -46,21 +48,21 @@ func pruneTimes(ts []time.Time, cut time.Time) []time.Time {
 	return kept
 }
 
-func (h *history) record(t time.Time) error {
+func (h *History) record(t time.Time) error {
 	h.Reinits = append(h.Reinits, t)
 	// keep a week, plenty for the per-day limit
 	h.Reinits = pruneTimes(h.Reinits, t.Add(-7*24*time.Hour))
 	return h.save()
 }
 
-func (h *history) recordFailback(t time.Time) error {
+func (h *History) recordFailback(t time.Time) error {
 	h.Failbacks = append(h.Failbacks, t)
 	h.Failbacks = pruneTimes(h.Failbacks, t.Add(-7*24*time.Hour))
 	h.HealthySince = time.Time{}
 	return h.save()
 }
 
-func (h *history) setHealthySince(t time.Time) error {
+func (h *History) setHealthySince(t time.Time) error {
 	if h.HealthySince.Equal(t) {
 		return nil
 	}
@@ -68,14 +70,14 @@ func (h *history) setHealthySince(t time.Time) error {
 	return h.save()
 }
 
-func (h *history) lastFailback() time.Time {
+func (h *History) lastFailback() time.Time {
 	if len(h.Failbacks) == 0 {
 		return time.Time{}
 	}
 	return h.Failbacks[len(h.Failbacks)-1]
 }
 
-func (h *history) save() error {
+func (h *History) save() error {
 	if h.path == "" {
 		return nil
 	}
@@ -98,14 +100,14 @@ func (h *history) save() error {
 	return os.Rename(tmp.Name(), h.path)
 }
 
-func (h *history) last() time.Time {
+func (h *History) last() time.Time {
 	if len(h.Reinits) == 0 {
 		return time.Time{}
 	}
 	return h.Reinits[len(h.Reinits)-1]
 }
 
-func (h *history) since(t time.Time) int {
+func (h *History) since(t time.Time) int {
 	n := 0
 	for _, r := range h.Reinits {
 		if r.After(t) {

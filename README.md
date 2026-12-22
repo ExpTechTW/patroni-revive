@@ -1,5 +1,7 @@
 # patroni-revive
 
+English | [繁體中文](README.zh-TW.md)
+
 Automatically reinitialize a [Patroni](https://github.com/patroni/patroni) replica that can no longer catch up — with guards so it never wipes the only good copy.
 
 ## Why
@@ -34,10 +36,25 @@ After triggering, it waits up to `-recovery-timeout` (30 min) for the replica to
 
 Each condition that blocks an action is reported once per episode, so a stuck replica does not flood the channel.
 
+## Preferred-primary failback (optional)
+
+After a failover the primary role stays wherever Patroni moved it. If one member should normally be the primary (closer to the applications, better hardware), start `patroni-revive` on that member with `-prefer-primary`. Enable it on **one** member only.
+
+While that member is a replica, it switches the primary role back (`POST /switchover`) only when **all** of these hold:
+
+1. The local member is a replica, `running` and `replication_state=streaming`.
+2. The cluster is not paused, and `GET /cluster` shows a running leader that is not this member.
+3. Its replication lag is known and at most `-failback-max-lag` (1 MiB).
+4. Conditions 1–3 have held continuously for `-failback-after` (1 h). Any break resets the window. The start of the window is kept in the state file, so a restart does not reset it.
+5. The last automatic failback was at least `-failback-cooldown` (6 h) ago.
+6. The current leader's API and PostgreSQL port are reachable **from this host**.
+
+It reports the switchover, or its failure. With `-dry-run` it only reports what it would do. For maintenance, `patronictl pause` stops it from acting.
+
 ## Install
 
 ```sh
-go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o patroni-revive .
+go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o patroni-revive ./cmd/patroni-revive
 install -m 755 patroni-revive /usr/local/bin/
 
 install -d -m 700 /etc/patroni-revive
@@ -71,15 +88,30 @@ Every flag can also be set by environment variable.
 | `-min-interval` | `PATRONI_REVIVE_MIN_INTERVAL` | `1h` | minimum time between reinits |
 | `-max-per-day` | `PATRONI_REVIVE_MAX_PER_DAY` | `3` | give up and alert after this many in 24 h |
 | `-recovery-timeout` | `PATRONI_REVIVE_RECOVERY_TIMEOUT` | `30m` | alert if still not streaming after this |
+| `-prefer-primary` | `PATRONI_REVIVE_PREFER_PRIMARY=1` | off | switch the primary role back to this member when it is a stable replica |
+| `-failback-after` | `PATRONI_REVIVE_FAILBACK_AFTER` | `1h` | continuous healthy streaming required before failback |
+| `-failback-cooldown` | `PATRONI_REVIVE_FAILBACK_COOLDOWN` | `6h` | minimum time between two automatic failbacks |
+| `-failback-max-lag` | `PATRONI_REVIVE_FAILBACK_MAX_LAG` | `1048576` | maximum replication lag in bytes for failback |
 | `-dry-run` | `PATRONI_REVIVE_DRY_RUN=1` | off | report instead of acting |
 | `-once` | – | – | one check, then exit |
 | `-test-notify` | – | – | send a test notification, then exit |
+| `-version` | – | – | print the version, then exit |
 
 ## Notes
 
 - Tested against Patroni 4.1 (PostgreSQL 18). It relies on `replication_state` in `GET /patroni`, available since Patroni 3.0.
 - Reinitializing means a full copy from the leader. It is meant for databases where that is cheap. For large ones, prefer a WAL archive (`restore_command`) so replicas can catch up instead.
 - Only the Go standard library is used.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `cmd/patroni-revive/` | entry point: flags, environment, secrets, wiring |
+| `internal/patroni/` | client for the local Patroni REST API |
+| `internal/revive/` | the decisions (reinitialize, failback) and the state file |
+| `internal/notify/` | Discord webhook notifications |
+| `deploy/` | systemd unit |
 
 ## License
 

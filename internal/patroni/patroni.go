@@ -1,4 +1,5 @@
-package main
+// Package patroni is a small client for the Patroni REST API of the local member.
+package patroni
 
 import (
 	"bytes"
@@ -79,8 +80,8 @@ func (c Cluster) Leader() (Member, bool) {
 	return Member{}, false
 }
 
-// Patroni talks to the REST API of the local Patroni member.
-type Patroni struct {
+// Client talks to the REST API of the local Patroni member.
+type Client struct {
 	BaseURL        string
 	User           string
 	Password       string
@@ -89,9 +90,11 @@ type Patroni struct {
 	Dial           func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-func newPatroni(baseURL, user, password string) *Patroni {
+// New returns a client for the Patroni REST API at baseURL, authenticating
+// POST requests with user and password when user is set.
+func New(baseURL, user, password string) *Client {
 	d := &net.Dialer{Timeout: 3 * time.Second}
-	return &Patroni{
+	return &Client{
 		BaseURL:        strings.TrimRight(baseURL, "/"),
 		User:           user,
 		Password:       password,
@@ -103,7 +106,7 @@ func newPatroni(baseURL, user, password string) *Patroni {
 
 // getJSON decodes the body whatever the status code: Patroni answers
 // /patroni with 503 and a full JSON body when PostgreSQL is not running.
-func (p *Patroni) getJSON(ctx context.Context, url string, v any) error {
+func (p *Client) getJSON(ctx context.Context, url string, v any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -124,14 +127,14 @@ func (p *Patroni) getJSON(ctx context.Context, url string, v any) error {
 }
 
 // Status returns the local member's view of itself.
-func (p *Patroni) Status(ctx context.Context) (Status, error) {
+func (p *Client) Status(ctx context.Context) (Status, error) {
 	var s Status
 	err := p.getJSON(ctx, p.BaseURL+"/patroni", &s)
 	return s, err
 }
 
 // Cluster returns the cluster as the local member sees it in the DCS.
-func (p *Patroni) Cluster(ctx context.Context) (Cluster, error) {
+func (p *Client) Cluster(ctx context.Context) (Cluster, error) {
 	var c Cluster
 	err := p.getJSON(ctx, p.BaseURL+"/cluster", &c)
 	return c, err
@@ -141,7 +144,7 @@ func (p *Patroni) Cluster(ctx context.Context) (Cluster, error) {
 // primary and that its PostgreSQL port accepts connections: a reinitialize
 // wipes the local data directory and copies it from the leader, so it must
 // never start while the leader is unreachable (e.g. a network partition).
-func (p *Patroni) CheckLeader(ctx context.Context, m Member) error {
+func (p *Client) CheckLeader(ctx context.Context, m Member) error {
 	if m.APIURL == "" {
 		return fmt.Errorf("leader %s has no api_url", m.Name)
 	}
@@ -165,7 +168,7 @@ func (p *Patroni) CheckLeader(ctx context.Context, m Member) error {
 // Reinitialize asks the local member to wipe its data directory and clone
 // it again from the leader (POST /reinitialize). Patroni itself refuses this
 // on the leader.
-func (p *Patroni) Reinitialize(ctx context.Context) error {
+func (p *Client) Reinitialize(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/reinitialize",
 		bytes.NewReader([]byte(`{"force": false}`)))
 	if err != nil {
@@ -190,7 +193,7 @@ func (p *Patroni) Reinitialize(ctx context.Context) error {
 // Switchover requests a planned switchover from leader to candidate via the
 // local Patroni REST API (POST /switchover). Patroni handles this synchronously
 // so SwitchoverHTTP uses a longer timeout than normal status queries.
-func (p *Patroni) Switchover(ctx context.Context, leader, candidate string) error {
+func (p *Client) Switchover(ctx context.Context, leader, candidate string) error {
 	payload, err := json.Marshal(struct {
 		Leader    string `json:"leader"`
 		Candidate string `json:"candidate"`
